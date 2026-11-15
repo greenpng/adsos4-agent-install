@@ -1,0 +1,52 @@
+{
+  "kind": "agent-install",
+  "repository": "greenpng/adsos4-agent-install",
+  "visibility": "public",
+  "status": "prepared-not-published",
+  "source_commit": "b73073bd4ee88ed1ebca2413c53e8d7f41fba68a",
+  "files": [
+    {
+      "path": "legacy-v3/installer/scripts/node.sh",
+      "type": "source",
+      "source_path": "installer/scripts/node.sh",
+      "sha256": "f5a39f439deab3837734502b31ce88b981b00cb66ad5ab9114a04ec8b57e7fc4",
+      "git_blob": "39047333cba358ecf7a911f16c7561f18cf193fa",
+      "source_commit": "b73073bd4ee88ed1ebca2413c53e8d7f41fba68a"
+    },
+    {
+      "path": ".github/workflows/checks.yml",
+      "type": "distribution",
+      "sha256": "0e5708378930dba87971a5a55eb98f2d919ba0c6ab5f16444756074d38592bb0"
+    },
+    {
+      "path": ".gitignore",
+      "type": "distribution",
+      "sha256": "eb29034540cf287679fbfba961b30c06ba90c189b8eb3f57d114db9d54a022de"
+    },
+    {
+      "path": "AGENTS.md",
+      "type": "distribution",
+      "sha256": "49a2addc7fa5f15be02300e33af10f6f352304e2ed56a8fbb366eeb0e81df694"
+    },
+    {
+      "path": "README.md",
+      "type": "distribution",
+      "sha256": "04d757d21c8b42ca6ce6b150efa3d564fbdc26002042fcb3f3c103b77a1a57f5"
+    },
+    {
+      "path": "runner-acceptance.md",
+      "type": "distribution",
+      "sha256": "5a83362c5ce8406196483d50e371b2c1df9e72cfed36daf5aec73a6b0c079681"
+    },
+    {
+      "path": "tests/test_template.py",
+      "type": "distribution",
+      "sha256": "072cc089f3db0a8d9ab2d4e4b2438c4e2380764f2cde95b88e41691788a2edc5"
+    },
+    {
+      "path": "tools/check_public.py",
+      "type": "distribution",
+      "sha256": "47da432f7c3367760b123206a9f9b3742ec0fcf2824404fdbbe14580969c74e5"
+    }
+  ]
+}

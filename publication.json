@@ -6,17 +6,9 @@
   "source_commit": "b73073bd4ee88ed1ebca2413c53e8d7f41fba68a",
   "files": [
     {
-      "path": "legacy-v3/installer/scripts/node.sh",
-      "type": "source",
-      "source_path": "installer/scripts/node.sh",
-      "sha256": "f5a39f439deab3837734502b31ce88b981b00cb66ad5ab9114a04ec8b57e7fc4",
-      "git_blob": "39047333cba358ecf7a911f16c7561f18cf193fa",
-      "source_commit": "b73073bd4ee88ed1ebca2413c53e8d7f41fba68a"
-    },
-    {
       "path": ".github/workflows/checks.yml",
       "type": "distribution",
-      "sha256": "0e5708378930dba87971a5a55eb98f2d919ba0c6ab5f16444756074d38592bb0"
+      "sha256": "f3a881d2bce387beb793c0f1d3d58434097b85bf65765a72fd7111a748ddb34b"
     },
     {
       "path": ".gitignore",
@@ -31,7 +23,31 @@
     {
       "path": "README.md",
       "type": "distribution",
-      "sha256": "04d757d21c8b42ca6ce6b150efa3d564fbdc26002042fcb3f3c103b77a1a57f5"
+      "sha256": "5b6e4e8a57c1bb01d78d39945cc427da0de6bff7de633accf3f3bb3bf8a5bb21"
+    },
+    {
+      "path": "install/adsos4_agent_install.py",
+      "type": "source",
+      "source_path": "src/install/adsos4_agent_install.py",
+      "sha256": "a49c781d50aa5c40da8e621d164c2a956aeb073f3a6da4828e3bbe5f032eee81",
+      "git_blob": "a82380ee6b9234fab3f6feffb397cbc2fb522247",
+      "source_commit": "6d874177e04373221366fd467ab36edfccfcc69b"
+    },
+    {
+      "path": "install/install_test.py",
+      "type": "source",
+      "source_path": "src/install/install_test.py",
+      "sha256": "f7147f953daa6561c31d843c04c4fa32314955d5ca22ce479ddb0783d021aab6",
+      "git_blob": "675372c8774178a54799b6acf678f6b3e7768774",
+      "source_commit": "6d874177e04373221366fd467ab36edfccfcc69b"
+    },
+    {
+      "path": "legacy-v3/installer/scripts/node.sh",
+      "type": "source",
+      "source_path": "installer/scripts/node.sh",
+      "sha256": "f5a39f439deab3837734502b31ce88b981b00cb66ad5ab9114a04ec8b57e7fc4",
+      "git_blob": "39047333cba358ecf7a911f16c7561f18cf193fa",
+      "source_commit": "b73073bd4ee88ed1ebca2413c53e8d7f41fba68a"
     },
     {
       "path": "runner-acceptance.md",
@@ -46,7 +62,8 @@
     {
       "path": "tools/check_public.py",
       "type": "distribution",
-      "sha256": "47da432f7c3367760b123206a9f9b3742ec0fcf2824404fdbbe14580969c74e5"
+      "sha256": "4583eb963a211a3caaadeb12875b77a0d6b1e93648b5a2da702c4e926b0901a2"
     }
-  ]
+  ],
+  "v4_source_commit": "6d874177e04373221366fd467ab36edfccfcc69b"
 }

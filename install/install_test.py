@@ -534,7 +534,8 @@ class GuardsTest(unittest.TestCase):
 
     def test_check_display_name(self):
         inst.check_display_name("node-01_CN")
-        for bad in ("", "a" * 101, "has space", "sl/ash"):
+        inst.check_display_name("a" * 64)
+        for bad in ("", "a" * 65, "a" * 101, "has space", "sl/ash"):
             with self.subTest(bad):
                 with self.assertRaises(inst.Refused):
                     inst.check_display_name(bad)
@@ -1246,6 +1247,173 @@ class RebindArgumentTest(unittest.TestCase):
         for bad in ("nd OLD", "nd/OLD", "x" * 65, "--name"):
             with self.assertRaises(inst.Refused):
                 inst.check_rebind_node(bad)
+
+
+@unittest.skipUnless(openssl_available(), "system OpenSSL is required")
+class TicketlessInPlaceUpgradeTest(unittest.TestCase):
+    def _seed_enrolled_state(self, state_dir, node_id="nd_" + "A" * 26, days=30, expired=False):
+        os.makedirs(os.path.join(state_dir, "runtime"), mode=0o700, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+        os.chmod(os.path.join(state_dir, "runtime"), 0o700)
+        key_path = os.path.join(state_dir, "identity.key")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-out", key_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(key_path, 0o600)
+        shutil.copyfile(key_path, os.path.join(state_dir, "runtime", "identity.key"))
+        os.chmod(os.path.join(state_dir, "runtime", "identity.key"), 0o600)
+
+        spki_der = subprocess.run(["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+                                  check=True, stdout=subprocess.PIPE).stdout
+        fingerprint = "sha256:" + hashlib.sha256(spki_der).hexdigest()
+
+        cert_path = os.path.join(state_dir, "runtime", "node.crt")
+        csr_path = os.path.join(state_dir, "node.csr")
+        subprocess.run(["openssl", "req", "-new", "-key", key_path, "-subj", "/CN=" + node_id, "-out", csr_path],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["openssl", "x509", "-req", "-in", csr_path, "-signkey", key_path,
+                        "-days", str(days), "-out", cert_path],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.unlink(csr_path)
+        os.chmod(cert_path, 0o600)
+
+        record = {
+            "version": 1,
+            "site": "https://website.example",
+            "ticket_sha256": "0" * 64,
+            "display_name": "node-01",
+            "fingerprint": fingerprint,
+            "state": "registered",
+            "created_at": "2026-01-01T00:00:00Z",
+            "completed_at": "2026-01-01T00:01:00Z",
+            "registration_snapshot": {
+                "node_id": node_id,
+                "cluster_id": "cl_" + "B" * 26,
+                "service": "ad-display",
+                "revision": 1,
+                "removed": False,
+            },
+        }
+        reg_path = os.path.join(state_dir, "registration.json")
+        with open(reg_path, "w") as handle:
+            json.dump(record, handle)
+        os.chmod(reg_path, 0o600)
+
+        enr_path = os.path.join(state_dir, "runtime", "enrollment.json")
+        with open(enr_path, "w") as handle:
+            json.dump({"node_wire": True, "observe_only": False, "node_id": node_id,
+                       "ticket_sha256": "0" * 64, "started_at": "2026-01-01T00:01:00Z"}, handle)
+        os.chmod(enr_path, 0o600)
+        return expired
+
+    def _stage_candidate(self, work):
+        key, spki, keyid = openssl_keypair(work)
+        payload, digest = canonical_manifest_text()
+        policy = operator_policy(expected_digest=digest, public_keys_spki_base64=[spki])
+        staging = os.path.join(work, "staging-" + secrets.token_hex(4))
+        candidate = build_candidate(staging, payload, key, keyid)
+        return policy, {
+            "staging": staging,
+            "candidate_dir": candidate,
+            "binary_path": os.path.join(candidate, "bin", "adsos4-agent"),
+            "result": {"version": "4.0.0", "module_digest": digest},
+            "binary_sha256": "sha256:" + hashlib.sha256(BINARY).hexdigest(),
+        }
+
+    def test_upgrade_subcommand_and_ticketless_install_restart_without_enroll_or_bootstrap(self):
+        for mode in ("upgrade_cmd", "install_no_ticket"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="adsos4-upg-") as work:
+                state_dir = os.path.join(work, "var", "lib", "adsos4-agent")
+                self._seed_enrolled_state(state_dir)
+                policy, staged = self._stage_candidate(work)
+                policy_path = os.path.join(work, "policy.json")
+                with open(policy_path, "w") as handle:
+                    json.dump(policy, handle)
+                bin_path = os.path.join(work, "usr", "local", "bin", "adsos4-agent")
+                trust_path = os.path.join(work, "etc", "release-trust.json")
+                unit_path = os.path.join(work, "etc", "adsos4-agent.service")
+                os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+                with open(unit_path, "w") as handle:
+                    handle.write("[Service]\nExecStart=%s run --state-dir %s --panel-origin https://panel.example --panel-ca-file %s\n" %
+                                 (bin_path, state_dir, policy_path))
+
+                argv = [
+                    "upgrade" if mode == "upgrade_cmd" else "install",
+                    "--policy", policy_path,
+                    "--distribution-url", "https://dist.example/dev/cluster-agent/cluster-agent/4.0.0/",
+                    "--layout", "object",
+                    "--state-dir", state_dir,
+                    "--binary-path", bin_path,
+                    "--download-root", os.path.join(work, "dl"),
+                    "--release-trust-file", trust_path,
+                ]
+                parsed = inst.build_parser().parse_args(argv)
+                parsed.unit_path = unit_path
+
+                status_json = json.dumps({
+                    "registration_state": "registered",
+                    "registration_snapshot": {"node_id": "nd_" + "A" * 26},
+                })
+                runner = FakeRunner(
+                    script=[(0, "{}"), (0, ""), (0, "active"), (0, status_json)],
+                    identities=[
+                        {"active": True, "pid": 111, "sha256": "sha256:" + "0" * 64},
+                        {"active": True, "pid": 222, "sha256": "sha256:" + hashlib.sha256(BINARY).hexdigest()},
+                    ],
+                )
+                now_valid = int(datetime.now(timezone.utc).timestamp()) * 10 ** 9
+                with patch.object(inst, "_require_root"), patch.object(inst, "download_and_verify", return_value=staged):
+                    buf = StringIO()
+                    with redirect_stdout(buf):
+                        report = inst.run_install(parsed, lambda _m: None, runner=runner, now_nanos=now_valid)
+                self.assertTrue(report["installed"])
+                self.assertTrue(report["upgraded"])
+                self.assertTrue(report["ready"])
+                with open(bin_path, "rb") as bin_fh:
+                    self.assertEqual(bin_fh.read(), BINARY)
+                self.assertEqual(stat.S_IMODE(os.stat(bin_path).st_mode), 0o755)
+                # Must NEVER invoke enroll or bootstrap on ticketless in-place upgrade!
+                self.assertFalse(any(cmd[1:2] in (["enroll"], ["bootstrap"]) for cmd in runner.executed))
+                self.assertEqual(runner.executed[0][:2], [bin_path, "install-service"])
+                self.assertIn("--panel-origin", runner.executed[0])
+                self.assertEqual(runner.executed[1], ["systemctl", "restart", inst.SERVICE_NAME])
+
+    def test_unenrolled_or_expired_cert_fails_closed_without_ticket_before_download(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-upg-neg-") as work:
+            policy, _ = self._stage_candidate(work)
+            policy_path = os.path.join(work, "policy.json")
+            with open(policy_path, "w") as handle:
+                json.dump(policy, handle)
+
+            # 1. Missing registration.json -> fails closed before download!
+            empty_state = os.path.join(work, "empty-state")
+            parsed_missing = inst.build_parser().parse_args([
+                "install", "--policy", policy_path,
+                "--distribution-url", "https://dist.example/dev/cluster-agent/cluster-agent/4.0.0/",
+                "--layout", "object", "--state-dir", empty_state,
+                "--binary-path", os.path.join(work, "bin", "adsos4-agent"),
+            ])
+            dl_calls = []
+            with patch.object(inst, "_require_root"), \
+                    patch.object(inst, "download_and_verify", side_effect=lambda *a, **k: dl_calls.append(1)):
+                with self.assertRaisesRegex(inst.Refused, "ticket-file"):
+                    inst.run_install(parsed_missing, lambda _m: None)
+            self.assertEqual(dl_calls, [])
+
+            # 2. Enrolled state with expired node.crt -> fails closed before download!
+            exp_state = os.path.join(work, "exp-state")
+            self._seed_enrolled_state(exp_state, days=1)
+            future_nanos = int((datetime.now(timezone.utc).timestamp() + 5 * 86400)) * 10 ** 9
+            parsed_exp = inst.build_parser().parse_args([
+                "upgrade", "--policy", policy_path,
+                "--distribution-url", "https://dist.example/dev/cluster-agent/cluster-agent/4.0.0/",
+                "--layout", "object", "--state-dir", exp_state,
+                "--binary-path", os.path.join(work, "bin", "adsos4-agent"),
+            ])
+            with patch.object(inst, "_require_root"), \
+                    patch.object(inst, "download_and_verify", side_effect=lambda *a, **k: dl_calls.append(1)):
+                with self.assertRaisesRegex(inst.Refused, "expired"):
+                    inst.run_upgrade(parsed_exp, lambda _m: None, now_nanos=future_nanos)
+            self.assertEqual(dl_calls, [])
 
 
 if __name__ == "__main__":

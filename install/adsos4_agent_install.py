@@ -856,6 +856,8 @@ def install_binary(source_path, binary_path, expected_sha):
                     dst.write(block)
                 dst.flush()
                 os.fsync(dst.fileno())
+                if os.geteuid() == 0:
+                    os.fchown(dst.fileno(), 0, 0)
                 os.fchmod(dst.fileno(), 0o755)
         finally:
             source.close()
@@ -990,9 +992,9 @@ def check_ca_file(path, what):
 
 
 def check_display_name(name):
-    if not name or len(name) > 100 or any(not (ch.isalnum() and ch.isascii()) and ch not in "_-"
-                                          for ch in name):
-        raise Refused("the display name must be 1..100 letters, digits, _ or -")
+    if not name or len(name) > 64 or any(not (ch.isalnum() and ch.isascii()) and ch not in "_-"
+                                         for ch in name):
+        raise Refused("the display name must be 1..64 letters, digits, _ or -")
     return name
 
 
@@ -1043,6 +1045,171 @@ def install_service_argv(binary, opts):
 
 def status_argv(binary, opts):
     return [binary, "status", "--state-dir", opts["state_dir"]]
+
+
+def _parse_openssl_asn1_time_nanos(value, what):
+    text = value.strip()
+    for fmt in ("%b %d %H:%M:%S %Y %Z", "%Y%m%d%H%M%SZ"):
+        try:
+            dt = datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+            return int(dt.timestamp()) * 1000000000
+        except ValueError:
+            continue
+    raise Refused("%s: unparseable X.509 timestamp %r" % (what, value))
+
+
+def _private_regular_file(path, max_bytes, what):
+    if os.path.islink(path) or os.path.basename(path) in (".", ".."):
+        raise Refused("%s: must be a plain regular file (no links)" % what)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise Refused("%s is missing; --ticket-file is required for initial node enrollment" % what)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid() or \
+            stat.S_IMODE(info.st_mode) != 0o600:
+        raise Refused("%s: must be an owner-only 0600 regular file" % what)
+    if info.st_size == 0 or info.st_size > max_bytes:
+        raise Refused("%s: invalid file size" % what)
+    with open(path, "rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) == 0 or len(data) > max_bytes:
+        raise Refused("%s: invalid file size" % what)
+    return data
+
+
+def verify_enrolled_node_identity(state_dir, now_nanos, expected_site="", expected_name=""):
+    """Verify state_dir holds a registered node identity + valid non-expired mTLS client cert & key."""
+    _openssl_ed25519_available()
+    if os.path.islink(state_dir) or not os.path.isdir(state_dir):
+        raise Refused("state directory %s has no enrolled node; --ticket-file is required" % state_dir)
+    dir_info = os.lstat(state_dir)
+    if dir_info.st_uid != os.geteuid() or (stat.S_IMODE(dir_info.st_mode) & 0o077):
+        raise Refused("state directory %s must be owner-private (0700)" % state_dir)
+
+    reg_path = os.path.join(state_dir, "registration.json")
+    reg_raw = _private_regular_file(reg_path, 32768, "registration.json")
+    record = _strict_json(reg_raw, "registration.json", 32768)
+    if record.get("state") != "registered":
+        raise Refused("node in %s is not registered (state=%r); --ticket-file is required" %
+                      (state_dir, record.get("state")))
+    snapshot = record.get("registration_snapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("removed") is True:
+        raise Refused("registration.json has no active node snapshot; --ticket-file is required")
+    node_id = snapshot.get("node_id", "")
+    cluster_id = snapshot.get("cluster_id", "")
+    if not isinstance(node_id, str) or not re.fullmatch(r"nd_[A-Za-z0-9_-]{1,96}", node_id) or \
+            not isinstance(cluster_id, str) or not cluster_id:
+        raise Refused("registration.json carries an invalid node_id or cluster_id")
+    saved_site = _plain_string(record.get("site", ""), "registration site").rstrip("/")
+    saved_name = _plain_string(record.get("display_name", ""), "registration display_name")
+    check_origin(saved_site, "registered website origin")
+    check_display_name(saved_name)
+    if expected_site and expected_site.rstrip("/") != saved_site:
+        raise Refused("--site does not match the registered website origin")
+    if expected_name and expected_name != saved_name:
+        raise Refused("--name does not match the registered node display_name")
+
+    runtime_dir = os.path.join(state_dir, "runtime")
+    key_candidates = [p for p in (os.path.join(state_dir, "identity.key"),
+                                  os.path.join(runtime_dir, "identity.key")) if os.path.lexists(p)]
+    if not key_candidates:
+        raise Refused("node identity private key is missing; --ticket-file is required")
+    key_bytes_list = [_private_regular_file(p, 16384, "node identity key") for p in key_candidates]
+    if len(key_bytes_list) == 2 and key_bytes_list[0] != key_bytes_list[1]:
+        raise Refused("state and runtime identity.key files disagree; refusing upgrade")
+    key_path = key_candidates[0]
+
+    cert_path = ""
+    for cand in (os.path.join(runtime_dir, "node.crt"), os.path.join(state_dir, "node.crt")):
+        if os.path.lexists(cand):
+            cert_path = cand
+            break
+    if not cert_path:
+        raise Refused("node mTLS client certificate is missing; --ticket-file is required")
+    _private_regular_file(cert_path, 65536, "node mTLS client certificate")
+
+    key_pub = subprocess.run(
+        ["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if key_pub.returncode != 0 or not key_pub.stdout:
+        raise Refused("node identity key could not be parsed as a private key")
+    key_spki_der = key_pub.stdout
+    fingerprint = "sha256:" + hashlib.sha256(key_spki_der).hexdigest()
+    if record.get("fingerprint") and record["fingerprint"] != fingerprint:
+        raise Refused("node identity key fingerprint does not match registration.json")
+
+    cert_pub_pem = subprocess.run(
+        ["openssl", "x509", "-in", cert_path, "-noout", "-pubkey"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if cert_pub_pem.returncode != 0 or not cert_pub_pem.stdout:
+        raise Refused("node mTLS client certificate is malformed")
+    cert_pub_der = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"],
+        input=cert_pub_pem.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if cert_pub_der.returncode != 0 or cert_pub_der.stdout != key_spki_der:
+        raise Refused("node mTLS client certificate public key does not match identity.key")
+
+    dates_proc = subprocess.run(
+        ["openssl", "x509", "-in", cert_path, "-noout", "-startdate", "-enddate"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if dates_proc.returncode != 0:
+        raise Refused("could not inspect node mTLS client certificate validity window")
+    not_before_ns = None
+    not_after_ns = None
+    for line in dates_proc.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("notBefore="):
+            not_before_ns = _parse_openssl_asn1_time_nanos(line.split("=", 1)[1], "node.crt notBefore")
+        elif line.startswith("notAfter="):
+            not_after_ns = _parse_openssl_asn1_time_nanos(line.split("=", 1)[1], "node.crt notAfter")
+    if not_before_ns is None or not_after_ns is None:
+        raise Refused("node mTLS client certificate is missing validity timestamps")
+    if now_nanos < not_before_ns or now_nanos >= not_after_ns:
+        raise Refused("node mTLS client certificate is expired or not yet valid; re-enroll with a fresh --ticket-file")
+
+    observe_only = False
+    node_wire = True
+    enr_path = os.path.join(runtime_dir, "enrollment.json")
+    if os.path.lexists(enr_path):
+        enr_raw = _private_regular_file(enr_path, 32768, "runtime/enrollment.json")
+        enr = _strict_json(enr_raw, "runtime/enrollment.json", 32768)
+        node_wire = bool(enr.get("node_wire", False))
+        observe_only = bool(enr.get("observe_only", False))
+
+    return {
+        "node_id": node_id,
+        "cluster_id": cluster_id,
+        "site": saved_site,
+        "name": saved_name,
+        "fingerprint": fingerprint,
+        "node_wire": node_wire,
+        "observe_only": observe_only,
+    }
+
+
+def _read_existing_unit_flags(unit_path="/etc/systemd/system/" + SERVICE_NAME):
+    """Read non-secret flags from an existing systemd unit so in-place upgrade preserves them."""
+    out = {"action_keys_file": "", "panel_origin": "", "panel_ca_file": "", "observe_only": False}
+    try:
+        if os.path.islink(unit_path) or not os.path.isfile(unit_path):
+            return out
+        with open(unit_path, "r", encoding="utf-8") as handle:
+            text = handle.read(16384)
+    except OSError:
+        return out
+    for line in text.splitlines():
+        if not line.startswith("ExecStart="):
+            continue
+        tokens = line[len("ExecStart="):].split()
+        if "--observe-only" in tokens:
+            out["observe_only"] = True
+        for flag, key in (("--action-keys-file", "action_keys_file"),
+                          ("--panel-origin", "panel_origin"),
+                          ("--panel-ca-file", "panel_ca_file")):
+            if flag in tokens:
+                idx = tokens.index(flag)
+                if idx + 1 < len(tokens):
+                    out[key] = tokens[idx + 1]
+    return out
 
 
 def download_and_verify(policy, distribution_url, layout, ca_file, download_root, now_nanos, log):
@@ -1152,9 +1319,18 @@ def _require_root():
 
 
 def run_install(args, log, runner=None, now_nanos=None):
-    """Full product chain. Every argument is validated before any download or host operation."""
+    """Full product chain or ticketless in-place binary upgrade when already enrolled."""
     _require_root()
+    upgrade_requested = getattr(args, "command", "install") == "upgrade" or \
+        bool(getattr(args, "upgrade", False)) or not bool(getattr(args, "ticket_file", ""))
+    if upgrade_requested and getattr(args, "ticket_file", "") and getattr(args, "command", "") == "upgrade":
+        raise Refused("upgrade does not accept --ticket-file; use install for ticketed re-enrollment")
+    if upgrade_requested:
+        return run_upgrade(args, log, runner=runner, now_nanos=now_nanos)
+
     policy = load_policy(args.policy)
+    if not getattr(args, "site", "") or not getattr(args, "name", ""):
+        raise Refused("--site and --name are required when installing with --ticket-file")
     opts = {
         "state_dir": check_target_path(args.state_dir, "state directory"),
         "binary_path": check_target_path(args.binary_path, "agent binary path", AGENT_BINARY_NAME),
@@ -1203,6 +1379,137 @@ def run_install(args, log, runner=None, now_nanos=None):
     _install_chain(opts, args, runner, report)
     print(json.dumps(report, sort_keys=True))
     return report
+
+
+def run_upgrade(args, log, runner=None, now_nanos=None):
+    """Ticketless in-place Agent binary & systemd unit upgrade for an already-enrolled node."""
+    _require_root()
+    policy = load_policy(args.policy)
+    now = now_nanos if now_nanos is not None else time.time_ns()
+    if getattr(args, "rebind_node", ""):
+        raise Refused("--rebind-node requires an enrollment ticket and cannot be used in ticketless upgrade")
+    state_dir = check_target_path(args.state_dir, "state directory")
+    binary_path = check_target_path(args.binary_path, "agent binary path", AGENT_BINARY_NAME)
+    expected_site = check_origin(args.site, "website origin") if getattr(args, "site", "") else ""
+    expected_name = check_display_name(args.name) if getattr(args, "name", "") else ""
+    action_keys_file = check_ca_file(args.action_keys_file, "action keys file") if getattr(args, "action_keys_file", "") else ""
+    panel_origin = check_origin(args.panel_origin, "panel origin") if getattr(args, "panel_origin", "") else ""
+    panel_ca_file = check_ca_file(args.panel_ca_file, "panel CA file") if getattr(args, "panel_ca_file", "") else ""
+    if bool(panel_origin) != bool(panel_ca_file):
+        raise Refused("the panel origin and panel CA file must be set together")
+
+    # Fail closed BEFORE any download or host write if node is not enrolled or mTLS cert is missing/expired.
+    enrolled = verify_enrolled_node_identity(state_dir, now, expected_site=expected_site, expected_name=expected_name)
+    unit_defaults = _read_existing_unit_flags(getattr(args, "unit_path", "/etc/systemd/system/" + SERVICE_NAME))
+    observe_only = bool(getattr(args, "observe_only", False)) or enrolled["observe_only"] or unit_defaults["observe_only"]
+    if not action_keys_file and not enrolled["node_wire"]:
+        action_keys_file = unit_defaults["action_keys_file"]
+    if not panel_origin and unit_defaults["panel_origin"] and unit_defaults["panel_ca_file"]:
+        panel_origin = unit_defaults["panel_origin"]
+        panel_ca_file = unit_defaults["panel_ca_file"]
+    if observe_only and (panel_origin or action_keys_file):
+        raise Refused("observation-only mode excludes panel and action options")
+
+    opts = {
+        "state_dir": state_dir,
+        "binary_path": binary_path,
+        "site": enrolled["site"],
+        "name": enrolled["name"],
+        "node_api_origin": "",
+        "node_api_ca_file": "",
+        "action_keys_file": action_keys_file,
+        "panel_origin": panel_origin,
+        "panel_ca_file": panel_ca_file,
+        "release_trust_file": getattr(args, "release_trust_file", DEFAULT_RELEASE_TRUST_PATH),
+        "observe_only": observe_only,
+    }
+    runner = runner or CommandRunner()
+    report = {
+        "installed": False,
+        "upgraded": False,
+        "ready": False,
+        "node_id": enrolled["node_id"],
+        "registration_state": "registered",
+        "notes": [],
+        "steps": {
+            "verify_enrolled_identity": {
+                "node_id": enrolled["node_id"],
+                "cluster_id": enrolled["cluster_id"],
+                "fingerprint": enrolled["fingerprint"],
+            }
+        },
+    }
+    staged = download_and_verify(policy, args.distribution_url, args.layout, getattr(args, "dist_ca_file", ""),
+                                 args.download_root, now, log)
+    try:
+        before = runner.service_identity(opts, allow_absent=True)
+        if before["active"] and getattr(args, "no_start", False):
+            raise Refused("--no-start cannot upgrade a running Agent; the service was left running")
+        report["steps"]["release_trust"] = persist_release_trust(policy, opts["release_trust_file"])
+        installed_digest = install_binary(staged["binary_path"], opts["binary_path"], staged["binary_sha256"])
+        report["steps"]["install_binary"] = {"path": opts["binary_path"], "sha256": installed_digest,
+                                             "version": staged["result"]["version"],
+                                             "module_digest": staged["result"]["module_digest"]}
+        report["installed"] = True
+    finally:
+        shutil.rmtree(staged["staging"])
+    _upgrade_chain(opts, args, runner, report, before)
+    print(json.dumps(report, sort_keys=True))
+    return report
+
+
+def _upgrade_chain(opts, args, runner, report, before):
+    """install-service -> restart/start -> status without requiring ticket/enroll/bootstrap."""
+
+    def step(name, argv):
+        code, output = runner.run(argv)
+        report["steps"][name] = {"exit_code": code}
+        if code != 0:
+            raise Refused("%s failed (exit %d): %s" % (name, code, output.strip()[:2000]))
+        return output
+
+    step("install_service", install_service_argv(opts["binary_path"], opts))
+    report["steps"]["install_service"] = {"service": SERVICE_NAME, "enabled": True, "started": False}
+    if getattr(args, "no_start", False):
+        report["upgraded"] = True
+        report["notes"].append("the upgraded binary and unit were installed (--no-start); "
+                               "ready stays false until a real start is observed")
+        return
+    expected = report["steps"]["install_binary"]["sha256"]
+    if not isinstance(expected, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
+        raise Refused("verified binary digest is unavailable; refusing activation")
+    activation = "restart" if before.get("active") else "start"
+    step("systemctl_" + activation, ["systemctl", activation, SERVICE_NAME])
+    code, active = runner.run(["systemctl", "is-active", SERVICE_NAME])
+    report["steps"]["start"] = {"service": SERVICE_NAME, "systemctl_is_active": active.strip(),
+                                "activation": activation, "started": False}
+    if code != 0 or active.strip() != "active":
+        report["notes"].append("the service did not reach active state; check journalctl -u %s; "
+                               "no healthy state is claimed" % SERVICE_NAME)
+        return
+    running = runner.service_identity(opts)
+    if not running["active"] or running["sha256"] != expected:
+        raise Refused("the running Agent is not the verified binary; no upgrade success is claimed")
+    report["steps"]["start"].update({"started": True, "running_sha256": running["sha256"],
+                                     "pid": running["pid"]})
+    status_output = step("status", status_argv(opts["binary_path"], opts))
+    try:
+        status = json.loads(status_output)
+        report["registration_state"] = status.get("registration_state", "registered")
+        snap_node = (status.get("registration_snapshot") or {}).get("node_id", "")
+        if snap_node:
+            report["node_id"] = snap_node
+    except ValueError:
+        report["registration_state"] = "unknown"
+    report["upgraded"] = True
+    if opts.get("observe_only"):
+        report["agent_started"] = True
+        report["service_execution_enabled"] = False
+        report["notes"].append("observation-only Agent upgraded in place; service execution is disabled")
+    else:
+        report["ready"] = True
+    report["notes"].append("in-place Agent binary upgrade completed without re-enrollment; "
+                           "installed and started is not verified health")
 
 
 def _install_chain(opts, args, runner, report):
@@ -1361,14 +1668,15 @@ def build_parser():
     parser = argparse.ArgumentParser(prog="adsos4_agent_install", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
 
-    install = commands.add_parser("install", help="download, verify, install the Agent and complete enrollment")
+    install = commands.add_parser("install", help="download, verify, install the Agent and complete enrollment (or upgrade in place when already enrolled)")
     install.add_argument("--policy", required=True, help="operator trust policy JSON (pinned key + expected digest/version/serial/environment)")
     install.add_argument("--distribution-url", required=True, help="authorized https distribution base URL (release key base)")
     install.add_argument("--layout", required=True, choices=("object", "github"), help="distribution layout: R2/S3 object keys or GitHub release assets")
     install.add_argument("--dist-ca-file", default="", help="explicit CA PEM for the distribution origin (default: system roots)")
-    install.add_argument("--site", required=True, help="website HTTPS origin")
-    install.add_argument("--ticket-file", required=True, help="private 0600 enrollment ticket file (contents never read by the installer)")
-    install.add_argument("--name", required=True, help="node display name (must match the registered binding on re-entry)")
+    install.add_argument("--site", default="", help="website HTTPS origin (required for initial enrollment)")
+    install.add_argument("--ticket-file", default="", help="private 0600 enrollment ticket file (required unless node is already enrolled)")
+    install.add_argument("--name", default="", help="node display name (1..64 chars; required for initial enrollment)")
+    install.add_argument("--upgrade", action="store_true", help="in-place binary upgrade using existing enrolled node identity without --ticket-file")
     install.add_argument("--ca-file", default="", help="explicit website server CA PEM (optional)")
     install.add_argument("--node-api-origin", default="", help="node mTLS API https origin (optional, explicit only)")
     install.add_argument("--node-api-ca-file", default="", help="node mTLS API server CA PEM (with --node-api-origin)")
@@ -1384,6 +1692,24 @@ def build_parser():
                          help="where the verified release public keys are pinned for later Agent candidate checks")
     install.add_argument("--no-start", action="store_true", help="install and enable the unit but do not start it")
 
+    upgrade = commands.add_parser("upgrade", help="ticketless in-place Agent binary upgrade for an already-enrolled node")
+    upgrade.add_argument("--policy", required=True, help="operator trust policy JSON (pinned key + expected digest/version/serial/environment)")
+    upgrade.add_argument("--distribution-url", required=True, help="authorized https distribution base URL (release key base)")
+    upgrade.add_argument("--layout", required=True, choices=("object", "github"), help="distribution layout: R2/S3 object keys or GitHub release assets")
+    upgrade.add_argument("--dist-ca-file", default="", help="explicit CA PEM for the distribution origin (default: system roots)")
+    upgrade.add_argument("--site", default="", help="optional website HTTPS origin check against registration.json")
+    upgrade.add_argument("--name", default="", help="optional node display name check against registration.json")
+    upgrade.add_argument("--action-keys-file", default="", help="manual compatibility mode: action keys PEM")
+    upgrade.add_argument("--observe-only", action="store_true", help="preserve observation-only systemd mode")
+    upgrade.add_argument("--panel-origin", default="", help="cluster-panel HTTPS origin (optional)")
+    upgrade.add_argument("--panel-ca-file", default="", help="cluster-panel CA PEM (with --panel-origin)")
+    upgrade.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="existing 4.0 agent state directory")
+    upgrade.add_argument("--binary-path", default=DEFAULT_BINARY_PATH, help="where the verified agent binary is installed")
+    upgrade.add_argument("--download-root", default=DEFAULT_DOWNLOAD_ROOT, help="0700 staging root for downloads")
+    upgrade.add_argument("--release-trust-file", default=DEFAULT_RELEASE_TRUST_PATH,
+                         help="where the verified release public keys are pinned for later Agent candidate checks")
+    upgrade.add_argument("--no-start", action="store_true", help="install and enable the unit but do not start/restart it")
+
     verify = commands.add_parser("verify-candidate", help="download and fully verify a candidate only; no install")
     verify.add_argument("--policy", required=True)
     verify.add_argument("--distribution-url", required=True)
@@ -1398,6 +1724,9 @@ def main(argv=None):
     try:
         if args.command == "install":
             run_install(args, _log)
+            return 0
+        if args.command == "upgrade":
+            run_upgrade(args, _log)
             return 0
         return run_verify(args, _log)
     except Refused as exc:

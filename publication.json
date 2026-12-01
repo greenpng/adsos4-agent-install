@@ -29,17 +29,17 @@
       "path": "install/adsos4_agent_install.py",
       "type": "source",
       "source_path": "src/install/adsos4_agent_install.py",
-      "sha256": "73f2b0ca2d694f113e6dca47fa5f7c5f7b7339c1034ce872f5e0dbdb76f7cac5",
-      "git_blob": "04daf21dbf5ad3a29c521caccdc858af2c2b196d",
-      "source_commit": "969db5634f74bf1da18d18b6324ebaca918d93a0"
+      "sha256": "33b4afee406cfb4f53c6a6295ffae88e32fe91357dd5942b8d794e8ab1468232",
+      "git_blob": "b608928473538cc0043e90bb89334f4907b0cc5e",
+      "source_commit": "0dc91bdbcdd70b206b172a37435d3d9369b0b705"
     },
     {
       "path": "install/install_test.py",
       "type": "source",
       "source_path": "src/install/install_test.py",
-      "sha256": "83a337fef72e975443ff07d5ddad8d00bdb00c1d55bd8e6cb2b4485a2e54649d",
-      "git_blob": "5b6cf9292bfc729b6874f33f2517b9372cf02002",
-      "source_commit": "969db5634f74bf1da18d18b6324ebaca918d93a0"
+      "sha256": "1ca69b160386be2aa431434f9efb856a1e4d13984065831e51e3598be0993906",
+      "git_blob": "4a98c2e2ad2805fa69de3bad243dab9ff2411f1c",
+      "source_commit": "0dc91bdbcdd70b206b172a37435d3d9369b0b705"
     },
     {
       "path": "legacy-v3/installer/scripts/node.sh",
@@ -65,5 +65,5 @@
       "sha256": "4583eb963a211a3caaadeb12875b77a0d6b1e93648b5a2da702c4e926b0901a2"
     }
   ],
-  "v4_source_commit": "969db5634f74bf1da18d18b6324ebaca918d93a0"
+  "v4_source_commit": "0dc91bdbcdd70b206b172a37435d3d9369b0b705"
 }

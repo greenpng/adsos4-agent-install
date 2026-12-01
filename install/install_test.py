@@ -1303,28 +1303,28 @@ class TicketlessInPlaceUpgradeTest(unittest.TestCase):
             json.dump({"node_wire": True, "observe_only": False, "node_id": node_id,
                        "ticket_sha256": "0" * 64, "started_at": "2026-01-01T00:01:00Z"}, handle)
         os.chmod(enr_path, 0o600)
-        return expired
+        return fingerprint
 
-    def _stage_candidate(self, work):
+    def _stage_candidate(self, work, version="4.0.0"):
         key, spki, keyid = openssl_keypair(work)
-        payload, digest = canonical_manifest_text()
-        policy = operator_policy(expected_digest=digest, public_keys_spki_base64=[spki])
+        payload, digest = canonical_manifest_text(version=version)
+        policy = operator_policy(expected_digest=digest, release_version=version, public_keys_spki_base64=[spki])
         staging = os.path.join(work, "staging-" + secrets.token_hex(4))
         candidate = build_candidate(staging, payload, key, keyid)
         return policy, {
             "staging": staging,
             "candidate_dir": candidate,
             "binary_path": os.path.join(candidate, "bin", "adsos4-agent"),
-            "result": {"version": "4.0.0", "module_digest": digest},
+            "result": {"version": version, "module_digest": digest},
             "binary_sha256": "sha256:" + hashlib.sha256(BINARY).hexdigest(),
-        }
+        }, key, spki, keyid, payload
 
     def test_upgrade_subcommand_and_ticketless_install_restart_without_enroll_or_bootstrap(self):
         for mode in ("upgrade_cmd", "install_no_ticket"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="adsos4-upg-") as work:
                 state_dir = os.path.join(work, "var", "lib", "adsos4-agent")
-                self._seed_enrolled_state(state_dir)
-                policy, staged = self._stage_candidate(work)
+                fp = self._seed_enrolled_state(state_dir)
+                policy, staged, _, _, _, _ = self._stage_candidate(work)
                 policy_path = os.path.join(work, "policy.json")
                 with open(policy_path, "w") as handle:
                     json.dump(policy, handle)
@@ -1351,7 +1351,14 @@ class TicketlessInPlaceUpgradeTest(unittest.TestCase):
 
                 status_json = json.dumps({
                     "registration_state": "registered",
+                    "fingerprint": fp,
                     "registration_snapshot": {"node_id": "nd_" + "A" * 26},
+                    "control_connection": "configured_unverified",
+                    "agent_version": "4.0.0",
+                    "mtls_cert_present": True,
+                    "cert_expires_at": "2030-01-01T00:00:00Z",
+                    "nodewire_tls_hot_reload_supported": True,
+                    "action_keys_loaded": True,
                 })
                 runner = FakeRunner(
                     script=[(0, "{}"), (0, ""), (0, "active"), (0, status_json)],
@@ -1368,6 +1375,10 @@ class TicketlessInPlaceUpgradeTest(unittest.TestCase):
                 self.assertTrue(report["installed"])
                 self.assertTrue(report["upgraded"])
                 self.assertTrue(report["ready"])
+                self.assertTrue(report["seat_preserved"])
+                self.assertTrue(report["mtls_cert_present"])
+                self.assertTrue(report["systemd_active"])
+                self.assertEqual(report["agent_version"], "4.0.0")
                 with open(bin_path, "rb") as bin_fh:
                     self.assertEqual(bin_fh.read(), BINARY)
                 self.assertEqual(stat.S_IMODE(os.stat(bin_path).st_mode), 0o755)
@@ -1377,9 +1388,139 @@ class TicketlessInPlaceUpgradeTest(unittest.TestCase):
                 self.assertIn("--panel-origin", runner.executed[0])
                 self.assertEqual(runner.executed[1], ["systemctl", "restart", inst.SERVICE_NAME])
 
+    def test_upgrade_with_version_flag_derives_site_url_and_verifies_pinned_release_trust(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-upg-ver-") as work:
+            state_dir = os.path.join(work, "var", "lib", "adsos4-agent")
+            fp = self._seed_enrolled_state(state_dir)
+            policy, staged, key_pem, spki, keyid, payload = self._stage_candidate(work, version="4.0.1")
+            shutil.rmtree(staged["staging"])
+            trust_path = os.path.join(work, "etc", "release-trust.json")
+            inst.persist_release_trust(policy, trust_path)
+
+            base = "/downloads/cluster-agent/cluster-agent/4.0.1/"
+            body_policy = json.dumps(policy).encode()
+            body_env = envelope_text(payload, key_pem, keyid).encode()
+            schedule = {
+                base + "policy.json": [
+                    FakeResponse(200, body_policy, {"Content-Length": str(len(body_policy))}),
+                    FakeResponse(200, body_policy, {"Content-Length": str(len(body_policy))}),
+                ],
+                base + "candidate/candidate.dsse.json": [
+                    FakeResponse(200, body_env, {"Content-Length": str(len(body_env))}),
+                ],
+                base + "candidate/bin/adsos4-agent": [
+                    FakeResponse(200, BINARY, {"Content-Length": str(len(BINARY))}),
+                ],
+            }
+            bin_path = os.path.join(work, "usr", "local", "bin", "adsos4-agent")
+            unit_path = os.path.join(work, "etc", "adsos4-agent.service")
+            os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+            with open(unit_path, "w") as handle:
+                handle.write("[Service]\nExecStart=%s run --state-dir %s\n" % (bin_path, state_dir))
+
+            parsed = inst.build_parser().parse_args([
+                "upgrade", "--version", "4.0.1",
+                "--state-dir", state_dir,
+                "--binary-path", bin_path,
+                "--download-root", os.path.join(work, "dl"),
+                "--release-trust-file", trust_path,
+            ])
+            parsed.unit_path = unit_path
+            status_json = json.dumps({
+                "registration_state": "registered",
+                "fingerprint": fp,
+                "registration_snapshot": {"node_id": "nd_" + "A" * 26},
+                "control_connection": "configured_unverified",
+                "agent_version": "4.0.1",
+                "mtls_cert_present": True,
+                "cert_expires_at": "2030-01-01T00:00:00Z",
+                "nodewire_tls_hot_reload_supported": True,
+                "action_keys_loaded": True,
+            })
+            runner = FakeRunner(
+                script=[(0, "{}"), (0, ""), (0, "active"), (0, status_json)],
+                identities=[
+                    {"active": True, "pid": 10, "sha256": "sha256:" + "0" * 64},
+                    {"active": True, "pid": 20, "sha256": "sha256:" + hashlib.sha256(BINARY).hexdigest()},
+                ],
+            )
+            original_downloader = inst.Downloader
+
+            def swapped(url, layout, ca_file=None, **kw):
+                return original_downloader(url, layout, connection_factory=fake_factory(schedule, []),
+                                           sleeper=lambda _s: None, **kw)
+
+            inst.Downloader = swapped
+            try:
+                now_valid = int(datetime.now(timezone.utc).timestamp()) * 10 ** 9
+                with patch.object(inst, "_require_root"):
+                    buf = StringIO()
+                    with redirect_stdout(buf):
+                        report = inst.run_upgrade(parsed, lambda _m: None, runner=runner, now_nanos=now_valid)
+                self.assertEqual(report["agent_version"], "4.0.1")
+                self.assertTrue(report["seat_preserved"])
+                self.assertTrue(report["mtls_cert_present"])
+                self.assertTrue(report["ready"])
+            finally:
+                inst.Downloader = original_downloader
+
+    def test_upgrade_rejects_version_policy_mismatch_and_post_upgrade_verification_failures(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-upg-bad-") as work:
+            state_dir = os.path.join(work, "var", "lib", "adsos4-agent")
+            fp = self._seed_enrolled_state(state_dir)
+            policy, staged, _, _, _, _ = self._stage_candidate(work, version="4.0.0")
+            policy_path = os.path.join(work, "policy.json")
+            with open(policy_path, "w") as handle:
+                json.dump(policy, handle)
+            bin_path = os.path.join(work, "usr", "local", "bin", "adsos4-agent")
+            trust_path = os.path.join(work, "etc", "release-trust.json")
+            unit_path = os.path.join(work, "etc", "adsos4-agent.service")
+            os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+            with open(unit_path, "w") as handle:
+                handle.write("[Service]\nExecStart=%s run --state-dir %s\n" % (bin_path, state_dir))
+
+            now_valid = int(datetime.now(timezone.utc).timestamp()) * 10 ** 9
+            # 1. --version disagrees with --policy -> refused before download
+            mismatch_args = inst.build_parser().parse_args([
+                "upgrade", "--version", "4.0.9", "--policy", policy_path,
+                "--state-dir", state_dir, "--binary-path", bin_path,
+            ])
+            with patch.object(inst, "_require_root"):
+                with self.assertRaisesRegex(inst.Refused, "does not match"):
+                    inst.run_upgrade(mismatch_args, lambda _m: None, now_nanos=now_valid)
+
+            # 2. Post-upgrade status failures (wrong agent_version, wrong fingerprint, missing mTLS cert)
+            bad_statuses = [
+                ("agent_version", {"registration_state": "registered", "fingerprint": fp, "registration_snapshot": {"node_id": "nd_" + "A" * 26}, "agent_version": "4.0.9", "mtls_cert_present": True, "cert_expires_at": "2030-01-01T00:00:00Z"}),
+                ("fingerprint", {"registration_state": "registered", "fingerprint": "sha256:" + "f" * 64, "registration_snapshot": {"node_id": "nd_" + "A" * 26}, "agent_version": "4.0.0", "mtls_cert_present": True, "cert_expires_at": "2030-01-01T00:00:00Z"}),
+                ("mTLS certificate absent", {"registration_state": "registered", "fingerprint": fp, "registration_snapshot": {"node_id": "nd_" + "A" * 26}, "agent_version": "4.0.0", "mtls_cert_present": False}),
+            ]
+            for regex, bad_status in bad_statuses:
+                with self.subTest(case=regex):
+                    parsed = inst.build_parser().parse_args([
+                        "upgrade", "--version", "4.0.0", "--policy", policy_path,
+                        "--distribution-url", "https://dist.example/dev/cluster-agent/cluster-agent/4.0.0/",
+                        "--state-dir", state_dir, "--binary-path", bin_path,
+                        "--download-root", os.path.join(work, "dl"), "--release-trust-file", trust_path,
+                    ])
+                    parsed.unit_path = unit_path
+                    staged_copy = copy.deepcopy(staged)
+                    runner = FakeRunner(
+                        script=[(0, "{}"), (0, ""), (0, "active"), (0, json.dumps(bad_status))],
+                        identities=[
+                            {"active": True, "pid": 1, "sha256": "sha256:" + "0" * 64},
+                            {"active": True, "pid": 2, "sha256": "sha256:" + hashlib.sha256(BINARY).hexdigest()},
+                        ],
+                    )
+                    with patch.object(inst, "_require_root"), patch.object(inst, "download_and_verify", return_value=staged_copy), patch.object(inst.shutil, "rmtree"):
+                        with self.assertRaisesRegex(inst.Refused, regex):
+                            inst.run_upgrade(parsed, lambda _m: None, runner=runner, now_nanos=now_valid)
+            shutil.rmtree(staged["staging"], ignore_errors=True)
+
     def test_unenrolled_or_expired_cert_fails_closed_without_ticket_before_download(self):
         with tempfile.TemporaryDirectory(prefix="adsos4-upg-neg-") as work:
-            policy, _ = self._stage_candidate(work)
+            policy, staged, _, _, _, _ = self._stage_candidate(work)
+            shutil.rmtree(staged["staging"])
             policy_path = os.path.join(work, "policy.json")
             with open(policy_path, "w") as handle:
                 json.dump(policy, handle)

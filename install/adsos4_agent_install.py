@@ -1381,10 +1381,96 @@ def run_install(args, log, runner=None, now_nanos=None):
     return report
 
 
+def _parse_rfc3339_nanos(value, what):
+    text = _plain_string(value, what)
+    match = TIME_RE.fullmatch(text)
+    if not match:
+        raise Refused("%s: invalid RFC3339 timestamp %r" % (what, value))
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        raise Refused("%s: invalid RFC3339 timestamp %r" % (what, value))
+    return int(dt.astimezone(timezone.utc).timestamp()) * 1000000000
+
+
+def load_release_trust(path):
+    """Load the locally pinned release trust file (adsos4.release-trust.v1)."""
+    if not os.path.isabs(path) or os.path.normpath(path) != path or path in _RESERVED_BASES:
+        raise Refused("the release trust file must be a clean absolute path")
+    if not os.path.lexists(path):
+        raise Refused("pinned release trust file %s is missing; pass --policy explicitly" % path)
+    info = os.lstat(path)
+    if os.path.islink(path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or \
+            info.st_uid != os.geteuid() or (stat.S_IMODE(info.st_mode) & 0o022):
+        raise Refused("the pinned release trust file is not a plain, owner-writable-only file; refusing")
+    raw = _read_regular_file(path, MAX_POLICY_BYTES)
+    trust = _strict_json(raw, "pinned release trust", MAX_POLICY_BYTES,
+                         {"format", "environment", "threshold", "public_keys_spki_base64"})
+    if trust.get("format") != RELEASE_TRUST_FORMAT:
+        raise Refused("pinned release trust format mismatch")
+    if trust.get("environment") not in ("development", "production"):
+        raise Refused("pinned release trust environment is invalid")
+    keys = trust.get("public_keys_spki_base64")
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 16:
+        raise Refused("pinned release trust keys are invalid")
+    threshold = _uint(trust.get("threshold"), "pinned release trust threshold", 32)
+    if threshold < 1 or threshold > len(keys):
+        raise Refused("pinned release trust threshold is invalid")
+    for encoded in keys:
+        _spki_public_key(encoded)
+    return trust
+
+
+def _default_upgrade_distribution_url(site, target_version):
+    return site.rstrip("/") + "/downloads/cluster-agent/cluster-agent/" + target_version + "/"
+
+
+def _resolve_upgrade_policy_and_url(args, enrolled):
+    target_version = getattr(args, "version", "") or ""
+    if target_version:
+        target_version = _plain_string(target_version, "--version")
+        if not VERSION_RE.fullmatch(target_version) or len(target_version) > 64:
+            raise Refused("--version is not an acceptable 4.x version")
+    policy_path = getattr(args, "policy", "") or ""
+    dist_url = getattr(args, "distribution_url", "") or ""
+    layout = getattr(args, "layout", "") or "object"
+    if policy_path:
+        policy = load_policy(policy_path)
+        if target_version and policy["release_version"] != target_version:
+            raise Refused("--version %r does not match pinned --policy release_version %r" %
+                          (target_version, policy["release_version"]))
+        if not dist_url:
+            dist_url = _default_upgrade_distribution_url(enrolled["site"], policy["release_version"])
+        return policy, dist_url, layout
+
+    if not target_version:
+        raise Refused("--policy or --version is required for upgrade")
+    trust_path = getattr(args, "release_trust_file", DEFAULT_RELEASE_TRUST_PATH)
+    trust = load_release_trust(trust_path)
+    if not dist_url:
+        dist_url = _default_upgrade_distribution_url(enrolled["site"], target_version)
+    downloader = Downloader(dist_url, layout, getattr(args, "dist_ca_file", ""))
+    with tempfile.TemporaryDirectory(prefix="adsos4-upg-policy-") as work:
+        wire_path = os.path.join(work, "policy.json")
+        downloader.fetch(POLICY_NAME, wire_path, MAX_POLICY_BYTES)
+        wire_raw = _read_regular_file(wire_path, MAX_POLICY_BYTES)
+    wire_policy = _strict_json(wire_raw, "upgrade policy.json", MAX_POLICY_BYTES, POLICY_KEYS)
+    validate_policy(wire_policy)
+    if wire_policy["release_version"] != target_version:
+        raise Refused("distributed policy release_version %r does not match requested --version %r" %
+                      (wire_policy["release_version"], target_version))
+    if wire_policy["environment"] != trust["environment"] or \
+            wire_policy["threshold"] != trust["threshold"] or \
+            sorted(wire_policy["public_keys_spki_base64"]) != sorted(trust["public_keys_spki_base64"]):
+        raise Refused("distributed policy trust keys/threshold/environment do not match locally pinned release-trust.json")
+    return wire_policy, dist_url, layout
+
+
 def run_upgrade(args, log, runner=None, now_nanos=None):
     """Ticketless in-place Agent binary & systemd unit upgrade for an already-enrolled node."""
     _require_root()
-    policy = load_policy(args.policy)
     now = now_nanos if now_nanos is not None else time.time_ns()
     if getattr(args, "rebind_node", ""):
         raise Refused("--rebind-node requires an enrollment ticket and cannot be used in ticketless upgrade")
@@ -1400,6 +1486,7 @@ def run_upgrade(args, log, runner=None, now_nanos=None):
 
     # Fail closed BEFORE any download or host write if node is not enrolled or mTLS cert is missing/expired.
     enrolled = verify_enrolled_node_identity(state_dir, now, expected_site=expected_site, expected_name=expected_name)
+    policy, dist_url, layout = _resolve_upgrade_policy_and_url(args, enrolled)
     unit_defaults = _read_existing_unit_flags(getattr(args, "unit_path", "/etc/systemd/system/" + SERVICE_NAME))
     observe_only = bool(getattr(args, "observe_only", False)) or enrolled["observe_only"] or unit_defaults["observe_only"]
     if not action_keys_file and not enrolled["node_wire"]:
@@ -1439,7 +1526,7 @@ def run_upgrade(args, log, runner=None, now_nanos=None):
             }
         },
     }
-    staged = download_and_verify(policy, args.distribution_url, args.layout, getattr(args, "dist_ca_file", ""),
+    staged = download_and_verify(policy, dist_url, layout, getattr(args, "dist_ca_file", ""),
                                  args.download_root, now, log)
     try:
         before = runner.service_identity(opts, allow_absent=True)
@@ -1453,12 +1540,12 @@ def run_upgrade(args, log, runner=None, now_nanos=None):
         report["installed"] = True
     finally:
         shutil.rmtree(staged["staging"])
-    _upgrade_chain(opts, args, runner, report, before)
+    _upgrade_chain(opts, args, runner, report, before, enrolled, now)
     print(json.dumps(report, sort_keys=True))
     return report
 
 
-def _upgrade_chain(opts, args, runner, report, before):
+def _upgrade_chain(opts, args, runner, report, before, enrolled, now_nanos):
     """install-service -> restart/start -> status without requiring ticket/enroll/bootstrap."""
 
     def step(name, argv):
@@ -1495,12 +1582,39 @@ def _upgrade_chain(opts, args, runner, report, before):
     status_output = step("status", status_argv(opts["binary_path"], opts))
     try:
         status = json.loads(status_output)
-        report["registration_state"] = status.get("registration_state", "registered")
-        snap_node = (status.get("registration_snapshot") or {}).get("node_id", "")
-        if snap_node:
-            report["node_id"] = snap_node
     except ValueError:
-        report["registration_state"] = "unknown"
+        raise Refused("post-upgrade adsos4-agent status did not return valid JSON")
+    if status.get("registration_state") != "registered":
+        raise Refused("post-upgrade node registration_state is %r, want 'registered'" % status.get("registration_state"))
+    snap_node = (status.get("registration_snapshot") or {}).get("node_id", "")
+    if snap_node != enrolled["node_id"]:
+        raise Refused("post-upgrade node_id %r does not match enrolled seat %r" % (snap_node, enrolled["node_id"]))
+    status_fp = status.get("fingerprint", "")
+    if status_fp != enrolled["fingerprint"]:
+        raise Refused("post-upgrade identity fingerprint %r does not match enrolled fingerprint %r" %
+                      (status_fp, enrolled["fingerprint"]))
+    target_version = report["steps"]["install_binary"]["version"]
+    reported_version = status.get("agent_version", "")
+    if reported_version != target_version:
+        raise Refused("post-upgrade agent_version %r does not match target version %r" %
+                      (reported_version, target_version))
+    if status.get("mtls_cert_present") is not True:
+        raise Refused("post-upgrade status reports mTLS certificate absent")
+    cert_expires_at = status.get("cert_expires_at", "")
+    exp_nanos = _parse_rfc3339_nanos(cert_expires_at, "status.cert_expires_at")
+    if exp_nanos <= now_nanos:
+        raise Refused("post-upgrade node mTLS certificate is expired")
+
+    report["registration_state"] = "registered"
+    report["node_id"] = snap_node
+    report["fingerprint"] = status_fp
+    report["seat_preserved"] = True
+    report["agent_version"] = reported_version
+    report["mtls_cert_present"] = True
+    report["cert_expires_at"] = cert_expires_at
+    report["nodewire_tls_hot_reload_supported"] = bool(status.get("nodewire_tls_hot_reload_supported", False))
+    report["action_keys_loaded"] = bool(status.get("action_keys_loaded", False))
+    report["systemd_active"] = True
     report["upgraded"] = True
     if opts.get("observe_only"):
         report["agent_started"] = True
@@ -1509,7 +1623,7 @@ def _upgrade_chain(opts, args, runner, report, before):
     else:
         report["ready"] = True
     report["notes"].append("in-place Agent binary upgrade completed without re-enrollment; "
-                           "installed and started is not verified health")
+                           "verified target agent_version, preserved seat/fingerprint, valid mTLS cert, and systemd active")
 
 
 def _install_chain(opts, args, runner, report):
@@ -1693,9 +1807,10 @@ def build_parser():
     install.add_argument("--no-start", action="store_true", help="install and enable the unit but do not start it")
 
     upgrade = commands.add_parser("upgrade", help="ticketless in-place Agent binary upgrade for an already-enrolled node")
-    upgrade.add_argument("--policy", required=True, help="operator trust policy JSON (pinned key + expected digest/version/serial/environment)")
-    upgrade.add_argument("--distribution-url", required=True, help="authorized https distribution base URL (release key base)")
-    upgrade.add_argument("--layout", required=True, choices=("object", "github"), help="distribution layout: R2/S3 object keys or GitHub release assets")
+    upgrade.add_argument("--version", default="", help="target cluster-agent release version (e.g. 4.0.1)")
+    upgrade.add_argument("--policy", default="", help="operator trust policy JSON (optional when --version and pinned release-trust.json are used)")
+    upgrade.add_argument("--distribution-url", default="", help="authorized https distribution base URL (optional when --version and saved site are used)")
+    upgrade.add_argument("--layout", default="object", choices=("object", "github"), help="distribution layout: R2/S3 object keys or GitHub release assets")
     upgrade.add_argument("--dist-ca-file", default="", help="explicit CA PEM for the distribution origin (default: system roots)")
     upgrade.add_argument("--site", default="", help="optional website HTTPS origin check against registration.json")
     upgrade.add_argument("--name", default="", help="optional node display name check against registration.json")

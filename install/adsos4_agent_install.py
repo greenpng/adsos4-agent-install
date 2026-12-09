@@ -90,6 +90,8 @@ DEFAULT_STATE_DIR = "/var/lib/adsos4/agent"
 DEFAULT_BINARY_PATH = "/usr/local/bin/adsos4-agent"
 DEFAULT_DOWNLOAD_ROOT = "/var/lib/adsos4/install-staging"
 SERVICE_NAME = "adsos4-agent.service"
+DEFAULT_UNIT_PATH = "/etc/systemd/system/" + SERVICE_NAME
+DEFAULT_RETAIN_ROOT = "/var/lib/adsos4/retained"
 # The operator release keys verified at install time are pinned here for the
 # Agent's own later candidate checks (base runtime install). Public keys only.
 DEFAULT_RELEASE_TRUST_PATH = "/etc/adsos4/agent/release-trust.json"
@@ -1761,6 +1763,152 @@ def _bootstrap_and_activate(opts, args, runner, report, step, enroll_result):
                            "acceptance is a separate step")
 
 
+def _paths_overlap(base, candidate):
+    """Return True if candidate is equal to or inside base (after resolving symlinks)."""
+    try:
+        real_base = os.path.realpath(base)
+        real_candidate = os.path.realpath(candidate)
+        return os.path.commonpath([real_base, real_candidate]) == real_base
+    except ValueError:
+        return False
+
+
+def _unlink_leaf_if_present(path, retain_root):
+    if _paths_overlap(retain_root, path) or _paths_overlap(path, retain_root):
+        raise Refused("refusing to touch path overlapping --retain-root: %s" % path)
+    if not os.path.lexists(path):
+        return False
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        raise Refused("refusing to unlink directory %s" % path)
+    os.unlink(path)
+    return True
+
+
+def run_uninstall(args, log, runner=None):
+    """Uninstall the Agent cleanly, preserving --retain-root (supports --dry-run, --force, --purge-state)."""
+    state_dir = check_target_path(args.state_dir, "state directory")
+    binary_path = check_target_path(args.binary_path, "agent binary path", AGENT_BINARY_NAME)
+    unit_path = check_target_path(args.unit_path, "systemd unit path", SERVICE_NAME)
+    release_trust_file = check_target_path(args.release_trust_file, "release trust file")
+    retain_root = check_target_path(args.retain_root, "retain root")
+
+    if args.purge_state and (_paths_overlap(state_dir, retain_root) or _paths_overlap(retain_root, state_dir)):
+        raise Refused("--purge-state cannot remove --retain-root or a parent containing it")
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    force = bool(getattr(args, "force", False))
+    purge_state = bool(getattr(args, "purge_state", False))
+
+    if not dry_run:
+        _require_root()
+
+    runner = runner or CommandRunner(dry_run=dry_run)
+    report = {
+        "command": "uninstall",
+        "dry_run": dry_run,
+        "force": force,
+        "purge_state": purge_state,
+        "uninstalled": False,
+        "retain_root": retain_root,
+        "retain_root_preserved": True,
+        "paths": {
+            "state_dir": state_dir,
+            "binary_path": binary_path,
+            "unit_path": unit_path,
+            "release_trust_file": release_trust_file,
+            "retain_root": retain_root,
+        },
+        "planned_actions": [],
+        "steps": {},
+        "notes": [],
+    }
+
+    agent_argv = [binary_path, "uninstall", "--state-dir", state_dir]
+    if force:
+        report["steps"]["agent_uninstall"] = {"skipped": True, "reason": "force"}
+        report["notes"].append("--force bypassed adsos4-agent uninstall node.leave confirmation")
+    elif dry_run:
+        report["planned_actions"].append({"step": "agent_uninstall", "argv": agent_argv})
+        report["steps"]["agent_uninstall"] = {"dry_run": True, "argv": agent_argv}
+    else:
+        if os.path.islink(binary_path) or not os.path.isfile(binary_path) or not os.path.isdir(state_dir):
+            raise Refused("agent binary or state directory is missing; pass --force to clean up without node.leave confirmation")
+        code, output = runner.run(agent_argv)
+        report["steps"]["agent_uninstall"] = {"exit_code": code, "argv": agent_argv}
+        if code != 0:
+            raise Refused("agent uninstall refused (exit %d): %s" % (code, output.strip()[:2000]))
+
+    disable_argv = ["systemctl", "disable", "--now", SERVICE_NAME]
+    if dry_run:
+        report["planned_actions"].append({"step": "systemctl_disable", "argv": disable_argv})
+        report["steps"]["systemctl_disable"] = {"dry_run": True, "argv": disable_argv}
+    else:
+        unit_existed = os.path.lexists(unit_path)
+        code, output = runner.run(disable_argv)
+        report["steps"]["systemctl_disable"] = {"exit_code": code, "argv": disable_argv}
+        if code != 0 and unit_existed and not force:
+            raise Refused("systemctl disable --now %s failed (exit %d): %s" %
+                          (SERVICE_NAME, code, output.strip()[:2000]))
+
+    unit_removed = False
+    for step_name, target in (
+        ("remove_unit", unit_path),
+        ("remove_binary", binary_path),
+        ("remove_release_trust", release_trust_file),
+    ):
+        if _paths_overlap(retain_root, target) or _paths_overlap(target, retain_root):
+            raise Refused("refusing to touch path overlapping --retain-root: %s" % target)
+        exists = os.path.lexists(target)
+        if dry_run:
+            report["planned_actions"].append({"step": step_name, "path": target, "exists": exists})
+            report["steps"][step_name] = {"dry_run": True, "path": target, "would_remove": exists}
+        else:
+            removed = _unlink_leaf_if_present(target, retain_root)
+            report["steps"][step_name] = {"removed": removed, "absent": not removed, "path": target}
+            if step_name == "remove_unit":
+                unit_removed = removed
+
+    reload_argv = ["systemctl", "daemon-reload"]
+    if dry_run:
+        report["planned_actions"].append({"step": "systemctl_daemon_reload", "argv": reload_argv})
+        report["steps"]["systemctl_daemon_reload"] = {"dry_run": True, "argv": reload_argv}
+    elif unit_removed:
+        code, output = runner.run(reload_argv)
+        report["steps"]["systemctl_daemon_reload"] = {"exit_code": code, "argv": reload_argv}
+        if code != 0 and not force:
+            raise Refused("systemctl daemon-reload failed (exit %d): %s" % (code, output.strip()[:2000]))
+
+    if purge_state:
+        if _paths_overlap(state_dir, retain_root) or _paths_overlap(retain_root, state_dir):
+            raise Refused("--purge-state cannot remove --retain-root or a parent containing it")
+        if dry_run:
+            exists = os.path.islink(state_dir) or os.path.isdir(state_dir) or os.path.lexists(state_dir)
+            report["planned_actions"].append({"step": "purge_state", "path": state_dir, "exists": exists})
+            report["steps"]["purge_state"] = {"dry_run": True, "path": state_dir, "would_remove": exists}
+        else:
+            removed_state = False
+            if os.path.islink(state_dir):
+                os.unlink(state_dir)
+                removed_state = True
+            elif os.path.isdir(state_dir):
+                shutil.rmtree(state_dir)
+                removed_state = True
+            elif os.path.lexists(state_dir):
+                os.unlink(state_dir)
+                removed_state = True
+            report["steps"]["purge_state"] = {"removed": removed_state, "path": state_dir}
+    else:
+        report["steps"]["purge_state"] = {"removed": False, "preserved": True, "path": state_dir}
+        report["notes"].append("state directory preserved (pass --purge-state to remove %s)" % state_dir)
+
+    report["uninstalled"] = not dry_run
+    log("uninstall %s (force=%s purge_state=%s dry_run=%s)" %
+        ("planned" if dry_run else "completed", force, purge_state, dry_run))
+    print(json.dumps(report, sort_keys=True))
+    return report
+
+
 def run_verify(args, log, now_nanos=None):
     """Download and fully verify only; no install, no host operations, no root needed."""
     policy = load_policy(args.policy)
@@ -1831,6 +1979,16 @@ def build_parser():
     verify.add_argument("--layout", required=True, choices=("object", "github"))
     verify.add_argument("--ca-file", default="", help="explicit CA PEM for the distribution origin")
     verify.add_argument("--download-dir", required=True, help="0700 staging root; a fresh subdirectory is created per run")
+
+    uninstall = commands.add_parser("uninstall", help="uninstall the Agent cleanly while preserving retained data")
+    uninstall.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="Agent state directory")
+    uninstall.add_argument("--binary-path", default=DEFAULT_BINARY_PATH, help="installed Agent binary path")
+    uninstall.add_argument("--unit-path", default=DEFAULT_UNIT_PATH, help="systemd unit file path")
+    uninstall.add_argument("--release-trust-file", default=DEFAULT_RELEASE_TRUST_PATH, help="pinned release trust file path")
+    uninstall.add_argument("--retain-root", default=DEFAULT_RETAIN_ROOT, help="retained data root (never deleted or touched)")
+    uninstall.add_argument("--dry-run", action="store_true", help="print JSON uninstall plan without mutating the host")
+    uninstall.add_argument("--force", action="store_true", help="skip adsos4-agent uninstall node.leave confirmation")
+    uninstall.add_argument("--purge-state", action="store_true", help="delete --state-dir after uninstall (never touches --retain-root)")
     return parser
 
 
@@ -1842,6 +2000,9 @@ def main(argv=None):
             return 0
         if args.command == "upgrade":
             run_upgrade(args, _log)
+            return 0
+        if args.command == "uninstall":
+            run_uninstall(args, _log)
             return 0
         return run_verify(args, _log)
     except Refused as exc:

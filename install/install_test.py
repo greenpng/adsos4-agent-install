@@ -1557,5 +1557,238 @@ class TicketlessInPlaceUpgradeTest(unittest.TestCase):
             self.assertEqual(dl_calls, [])
 
 
+class UninstallTest(unittest.TestCase):
+    def _seed_install_layout(self, work):
+        state_dir = os.path.join(work, "var", "lib", "adsos4", "agent")
+        bin_path = os.path.join(work, "usr", "local", "bin", "adsos4-agent")
+        unit_path = os.path.join(work, "etc", "systemd", "system", "adsos4-agent.service")
+        trust_path = os.path.join(work, "etc", "adsos4", "agent", "release-trust.json")
+        retain_root = os.path.join(work, "var", "lib", "adsos4", "retained")
+        retained_file = os.path.join(retain_root, "op_LEAVE01", "k3s-storage", "data.db")
+        for p in (state_dir, os.path.dirname(bin_path), os.path.dirname(unit_path),
+                  os.path.dirname(trust_path), os.path.dirname(retained_file)):
+            os.makedirs(p, exist_ok=True)
+        with open(os.path.join(state_dir, "registration.json"), "w") as handle:
+            handle.write('{"state":"registered"}\n')
+        with open(bin_path, "wb") as handle:
+            handle.write(BINARY)
+        with open(unit_path, "w") as handle:
+            handle.write("[Service]\nExecStart=%s run --state-dir %s\n" % (bin_path, state_dir))
+        with open(trust_path, "w") as handle:
+            handle.write('{"format":"adsos4.release-trust.v1"}\n')
+        with open(retained_file, "wb") as handle:
+            handle.write(b"retained-db-bytes")
+        return state_dir, bin_path, unit_path, trust_path, retain_root, retained_file
+
+    def test_uninstall_dry_run_emits_plan_without_mutating_host(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-uninst-dry-") as work:
+            state_dir, bin_path, unit_path, trust_path, retain_root, retained_file = self._seed_install_layout(work)
+            parsed = inst.build_parser().parse_args([
+                "uninstall", "--dry-run",
+                "--state-dir", state_dir,
+                "--binary-path", bin_path,
+                "--unit-path", unit_path,
+                "--release-trust-file", trust_path,
+                "--retain-root", retain_root,
+            ])
+            runner = FakeRunner(script=[])
+            buf = StringIO()
+            with redirect_stdout(buf):
+                report = inst.run_uninstall(parsed, lambda _m: None, runner=runner)
+            self.assertTrue(report["dry_run"])
+            self.assertFalse(report["uninstalled"])
+            self.assertTrue(report["retain_root_preserved"])
+            self.assertEqual(runner.executed, [])
+            self.assertTrue(os.path.exists(bin_path))
+            self.assertTrue(os.path.exists(unit_path))
+            self.assertTrue(os.path.exists(trust_path))
+            self.assertTrue(os.path.exists(state_dir))
+            self.assertTrue(os.path.exists(retained_file))
+            plan_steps = [a["step"] for a in report["planned_actions"]]
+            self.assertIn("agent_uninstall", plan_steps)
+            self.assertIn("systemctl_disable", plan_steps)
+            self.assertIn("remove_unit", plan_steps)
+            self.assertIn("remove_binary", plan_steps)
+            self.assertIn("remove_release_trust", plan_steps)
+            self.assertNotIn("purge_state", plan_steps)
+            parsed_out = json.loads(buf.getvalue())
+            self.assertEqual(parsed_out["command"], "uninstall")
+
+    def test_uninstall_default_invokes_agent_and_preserves_state_and_retain_root(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-uninst-ok-") as work:
+            state_dir, bin_path, unit_path, trust_path, retain_root, retained_file = self._seed_install_layout(work)
+            parsed = inst.build_parser().parse_args([
+                "uninstall",
+                "--state-dir", state_dir,
+                "--binary-path", bin_path,
+                "--unit-path", unit_path,
+                "--release-trust-file", trust_path,
+                "--retain-root", retain_root,
+            ])
+            runner = FakeRunner(script=[(0, '{"operation_id":"op_LEAVE01"}'), (0, ""), (0, "")])
+            with patch.object(inst, "_require_root"):
+                buf = StringIO()
+                with redirect_stdout(buf):
+                    report = inst.run_uninstall(parsed, lambda _m: None, runner=runner)
+            self.assertTrue(report["uninstalled"])
+            self.assertTrue(report["retain_root_preserved"])
+            self.assertEqual(runner.executed[0], [bin_path, "uninstall", "--state-dir", state_dir])
+            self.assertEqual(runner.executed[1], ["systemctl", "disable", "--now", inst.SERVICE_NAME])
+            self.assertEqual(runner.executed[2], ["systemctl", "daemon-reload"])
+            self.assertFalse(os.path.lexists(bin_path))
+            self.assertFalse(os.path.lexists(unit_path))
+            self.assertFalse(os.path.lexists(trust_path))
+            self.assertTrue(os.path.isdir(state_dir))
+            with open(retained_file, "rb") as handle:
+                self.assertEqual(handle.read(), b"retained-db-bytes")
+
+    def test_uninstall_refuses_when_agent_leave_unconfirmed_unless_forced(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-uninst-leave-") as work:
+            state_dir, bin_path, unit_path, trust_path, retain_root, retained_file = self._seed_install_layout(work)
+            parsed = inst.build_parser().parse_args([
+                "uninstall",
+                "--state-dir", state_dir,
+                "--binary-path", bin_path,
+                "--unit-path", unit_path,
+                "--release-trust-file", trust_path,
+                "--retain-root", retain_root,
+            ])
+            runner = FakeRunner(script=[(2, "uninstall refused: remove this node in the website first")])
+            with patch.object(inst, "_require_root"):
+                with self.assertRaisesRegex(inst.Refused, "agent uninstall refused"):
+                    inst.run_uninstall(parsed, lambda _m: None, runner=runner)
+            # Nothing deleted when agent uninstall refuses.
+            self.assertTrue(os.path.exists(bin_path))
+            self.assertTrue(os.path.exists(unit_path))
+            self.assertTrue(os.path.exists(trust_path))
+            self.assertTrue(os.path.exists(retained_file))
+
+            # With --force + --purge-state, skips agent uninstall and removes state_dir while preserving retain_root.
+            forced = inst.build_parser().parse_args([
+                "uninstall", "--force", "--purge-state",
+                "--state-dir", state_dir,
+                "--binary-path", bin_path,
+                "--unit-path", unit_path,
+                "--release-trust-file", trust_path,
+                "--retain-root", retain_root,
+            ])
+            forced_runner = FakeRunner(script=[(0, ""), (0, "")])
+            with patch.object(inst, "_require_root"):
+                buf = StringIO()
+                with redirect_stdout(buf):
+                    report = inst.run_uninstall(forced, lambda _m: None, runner=forced_runner)
+            self.assertTrue(report["uninstalled"])
+            self.assertTrue(report["steps"]["agent_uninstall"]["skipped"])
+            self.assertTrue(report["steps"]["purge_state"]["removed"])
+            self.assertFalse(os.path.lexists(state_dir))
+            self.assertFalse(os.path.lexists(bin_path))
+            self.assertFalse(os.path.lexists(unit_path))
+            self.assertFalse(os.path.lexists(trust_path))
+            with open(retained_file, "rb") as handle:
+                self.assertEqual(handle.read(), b"retained-db-bytes")
+
+    def test_uninstall_refuses_purge_state_overlapping_retain_root(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-uninst-overlap-") as work:
+            state_dir = os.path.join(work, "var", "lib", "adsos4")
+            retain_root = os.path.join(state_dir, "retained")
+            os.makedirs(retain_root, exist_ok=True)
+            parsed = inst.build_parser().parse_args([
+                "uninstall", "--force", "--purge-state",
+                "--state-dir", state_dir,
+                "--binary-path", os.path.join(work, "usr", "local", "bin", "adsos4-agent"),
+                "--unit-path", os.path.join(work, "etc", "systemd", "system", "adsos4-agent.service"),
+                "--release-trust-file", os.path.join(work, "etc", "adsos4", "release-trust.json"),
+                "--retain-root", retain_root,
+            ])
+            with patch.object(inst, "_require_root"):
+                with self.assertRaisesRegex(inst.Refused, "retain-root"):
+                    inst.run_uninstall(parsed, lambda _m: None)
+            self.assertTrue(os.path.isdir(retain_root))
+
+    def test_uninstall_refuses_purge_state_via_symlink_to_retain_root_and_unlinks_distinct_symlink(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-uninst-symlink-") as work:
+            retain_root = os.path.join(work, "var", "lib", "adsos4", "retained")
+            retained_sub = os.path.join(retain_root, "sub")
+            retained_file = os.path.join(retained_sub, "keep.db")
+            os.makedirs(retained_sub, exist_ok=True)
+            with open(retained_file, "wb") as handle:
+                handle.write(b"important-retained-state")
+
+            sym_to_retain = os.path.join(work, "sym-retain")
+            os.symlink(retain_root, sym_to_retain)
+
+            # 1. --state-dir <symlink_to_retain_root>/sub --purge-state --force must be refused without deleting retained files.
+            bin_path = os.path.join(work, "usr", "local", "bin", "adsos4-agent")
+            unit_path = os.path.join(work, "etc", "systemd", "system", "adsos4-agent.service")
+            trust_path = os.path.join(work, "etc", "adsos4", "release-trust.json")
+            for p in (bin_path, unit_path, trust_path):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as handle:
+                    handle.write(b"x")
+
+            parsed_sub = inst.build_parser().parse_args([
+                "uninstall", "--force", "--purge-state",
+                "--state-dir", os.path.join(sym_to_retain, "sub"),
+                "--binary-path", bin_path,
+                "--unit-path", unit_path,
+                "--release-trust-file", trust_path,
+                "--retain-root", retain_root,
+            ])
+            runner_sub = FakeRunner(script=[])
+            with patch.object(inst, "_require_root"):
+                with self.assertRaisesRegex(inst.Refused, "retain-root"):
+                    inst.run_uninstall(parsed_sub, lambda _m: None, runner=runner_sub)
+            self.assertEqual(runner_sub.executed, [])
+            with open(retained_file, "rb") as handle:
+                self.assertEqual(handle.read(), b"important-retained-state")
+            self.assertTrue(os.path.exists(bin_path))
+
+            # 2. --state-dir <symlink_to_retain_root> --purge-state --force must also be refused.
+            parsed_direct = inst.build_parser().parse_args([
+                "uninstall", "--force", "--purge-state",
+                "--state-dir", sym_to_retain,
+                "--binary-path", bin_path,
+                "--unit-path", unit_path,
+                "--release-trust-file", trust_path,
+                "--retain-root", retain_root,
+            ])
+            with patch.object(inst, "_require_root"):
+                with self.assertRaisesRegex(inst.Refused, "retain-root"):
+                    inst.run_uninstall(parsed_direct, lambda _m: None, runner=runner_sub)
+            self.assertTrue(os.path.islink(sym_to_retain))
+            with open(retained_file, "rb") as handle:
+                self.assertEqual(handle.read(), b"important-retained-state")
+
+            # 3. Distinct symlinked --state-dir only unlinks the symlink leaf, leaving target dir and retain_root intact.
+            distinct_target = os.path.join(work, "distinct-target")
+            os.makedirs(distinct_target, exist_ok=True)
+            distinct_file = os.path.join(distinct_target, "keep.txt")
+            with open(distinct_file, "wb") as handle:
+                handle.write(b"distinct-target-bytes")
+            sym_distinct = os.path.join(work, "var", "lib", "adsos4", "agent-link")
+            os.symlink(distinct_target, sym_distinct)
+
+            parsed_distinct = inst.build_parser().parse_args([
+                "uninstall", "--force", "--purge-state",
+                "--state-dir", sym_distinct,
+                "--binary-path", bin_path,
+                "--unit-path", unit_path,
+                "--release-trust-file", trust_path,
+                "--retain-root", retain_root,
+            ])
+            runner_distinct = FakeRunner(script=[(0, ""), (0, "")])
+            with patch.object(inst, "_require_root"):
+                buf = StringIO()
+                with redirect_stdout(buf):
+                    report = inst.run_uninstall(parsed_distinct, lambda _m: None, runner=runner_distinct)
+            self.assertTrue(report["uninstalled"])
+            self.assertTrue(report["steps"]["purge_state"]["removed"])
+            self.assertFalse(os.path.lexists(sym_distinct))
+            with open(distinct_file, "rb") as handle:
+                self.assertEqual(handle.read(), b"distinct-target-bytes")
+            with open(retained_file, "rb") as handle:
+                self.assertEqual(handle.read(), b"important-retained-state")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
